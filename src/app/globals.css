@@ -1,0 +1,36 @@
+@import "tailwindcss";
+
+@theme {
+  --color-fire: #ff5a1f;
+  --color-ice: #5ecbff;
+  --color-lightning: #ffe14d;
+  --color-night: #05070f;
+}
+
+html,
+body {
+  background: var(--color-night);
+  color: #f5f7ff;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@keyframes danger {
+  0%, 100% { background-color: rgba(220, 38, 38, 0); }
+  50% { background-color: rgba(220, 38, 38, 0.35); }
+}
+
+@keyframes minion-bob {
+  0%, 100% { transform: translate3d(-50%, 0, 0); }
+  50% { transform: translate3d(-50%, -10px, 0); }
+}
+
+@keyframes pulse-in {
+  from { transform: scale(0.6); opacity: 0; }
+  to { transform: scale(1); opacity: 1; }
+}
+
+@keyframes shot-fly {
+  from { transform: translate3d(-50%, 62vh, 0) scale(.5); opacity: .35; }
+  70% { opacity: 1; }
+  to { transform: translate3d(-50%, 0, 0) scale(1.15); opacity: 0; }
+}

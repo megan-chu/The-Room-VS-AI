@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+.claude
+supabase/.temp
+.next
+node_modules
+*.tsbuildinfo
+CHECKLIST.md
