@@ -22,6 +22,7 @@ import {
   ELEMENT_META,
   HP_PRESETS,
   LOBBY_COUNTDOWN_SECONDS,
+  WEAPONS,
   ZONES,
   ZONE_META,
   type AdaptResponse,
@@ -30,6 +31,7 @@ import {
   type BroadcastState,
   type GameState,
   type Minion,
+  type Weapon,
   type Zone,
 } from "@/types/game";
 
@@ -38,7 +40,7 @@ const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const minionTarget = (players: number) => Math.min(40, Math.max(6, Math.round(players * 3.5)));
 /** Seconds a crab takes to charge from the horizon to the front of the screen. */
 const APPROACH_SECONDS = 3.2;
-type StageShot = { id: number; weapon: string; zone: Zone; aimY: number };
+type StageShot = { id: string; weapon: Weapon; zone: Zone; aimY: number; target: "boss" | "minion" };
 
 /** Phones can't reach "localhost", so swap it for the laptop's LAN IP in dev. */
 async function resolveJoinUrl(): Promise<string> {
@@ -92,6 +94,7 @@ export default function StagePage() {
   const stateRef = useRef<GameState | null>(null);
   const particleRef = useRef<ParticleCanvasHandle>(null);
   const minionsRef = useRef<Map<string, Minion>>(new Map());
+  const seenShotIds = useRef(new Set<string>());
   const playersRef = useRef<ZoneCounts>(emptyZones());
   const damageLog = useRef<{ t: number; d: number }[]>([]);
   const broadcastRef = useRef<ReturnType<ReturnType<typeof getSupabase>["channel"]> | null>(null);
@@ -268,9 +271,21 @@ export default function StagePage() {
     const input = sb
       .channel(INPUT_CHANNEL, { config: { broadcast: { self: false } } })
       .on("broadcast", { event: "shot" }, ({ payload }) => {
-        const shot = payload as { weapon?: string; zone?: Zone; aimY?: number };
-        if (!shot.zone || !shot.weapon || !ZONES.includes(shot.zone)) return;
-        const next = { id: Date.now() + Math.random(), weapon: shot.weapon, zone: shot.zone, aimY: shot.aimY ?? 0.42 };
+        const shot = payload as { shotId?: string; weapon?: string; target?: string; zone?: Zone; aimY?: number };
+        if (!shot.zone || !ZONES.includes(shot.zone) || !shot.weapon || !WEAPONS.includes(shot.weapon as Weapon)) return;
+        if (shot.shotId && seenShotIds.current.has(shot.shotId)) return;
+        if (shot.shotId) {
+          seenShotIds.current.add(shot.shotId);
+          if (seenShotIds.current.size > 500) seenShotIds.current.delete(seenShotIds.current.values().next().value!);
+        }
+        const aimY = typeof shot.aimY === "number" && Number.isFinite(shot.aimY) ? Math.max(0.08, Math.min(0.92, shot.aimY)) : 0.35;
+        const next: StageShot = {
+          id: shot.shotId ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          weapon: shot.weapon as Weapon,
+          target: shot.target === "minion" ? "minion" : "boss",
+          zone: shot.zone,
+          aimY,
+        };
         setShots((current) => [...current.slice(-20), next]);
         window.setTimeout(() => setShots((current) => current.filter((item) => item.id !== next.id)), 700);
       })
@@ -508,7 +523,7 @@ export default function StagePage() {
           className="pointer-events-none absolute z-[15] text-3xl"
           style={{ left: `${shot.zone === "left" ? 25 : shot.zone === "center" ? 50 : 75}%`, top: `${shot.aimY * 100}%` }}
         >
-          <span className="block" style={{ color: shot.weapon === "water" ? "#60a5fa" : ELEMENT_META[shot.weapon as keyof typeof ELEMENT_META]?.color ?? "white", animation: "shot-fly 650ms cubic-bezier(.2,.8,.2,1) both" }}>✦</span>
+          <span className="block" style={{ color: ELEMENT_META[shot.weapon].color, animation: "shot-fly 650ms cubic-bezier(.2,.8,.2,1) both" }}>{ELEMENT_META[shot.weapon].emoji}</span>
         </span>
       ))}
       <ParticleCanvas ref={particleRef} />

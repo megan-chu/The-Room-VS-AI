@@ -326,9 +326,37 @@ export default function PlayPage() {
     navigator.vibrate?.(30);
     playAttackSound(weapon);
 
-    void roomChannel.current
-      ?.httpSend("shot", { weapon, target: shotTarget, zone: p.zone, aimY: aimRef.current, at: Date.now() })
-      .catch(() => undefined);
+    const shotPayload = {
+      shotId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      weapon,
+      target: shotTarget,
+      zone: p.zone,
+      aimY: aimRef.current,
+      at: Date.now(),
+    };
+    void (async () => {
+      const channel = roomChannel.current;
+      if (!channel) {
+        showToast("Stage connection is not ready. Rejoin the room.");
+        return;
+      }
+      const fallback = async () => {
+        const response = await channel.send({ type: "broadcast", event: "shot", payload: shotPayload });
+        if (response !== "ok") showToast("Shot couldn't sync to the stage. Check the connection.");
+      };
+      try {
+        const response = await channel.httpSend("shot", shotPayload);
+        if (!response.success) await fallback();
+      } catch {
+        // The legacy batch endpoint supports older Realtime servers. The stage
+        // deduplicates by shotId if the HTTP request reached it before failing.
+        try {
+          await fallback();
+        } catch {
+          showToast("Shot couldn't sync to the stage. Check the connection.");
+        }
+      }
+    })();
 
     if (shotTarget === "minion") {
       popup(`👾 -${weapon === "water" ? 5 : 10}`, ELEMENT_META[weapon].color, x, y);
