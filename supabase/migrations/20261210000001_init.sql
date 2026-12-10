@@ -464,7 +464,9 @@ begin
          weak_element = 'lightning',
          target_zone = 'none',
          last_taunt = 'Marina Bay belongs to the abyss!',
-         starts_at = now() + make_interval(secs => greatest(0, p_countdown_seconds)),
+         -- 0 or null = manual start only (no timer)
+         starts_at = case when coalesce(p_countdown_seconds, 0) > 0
+                          then now() + make_interval(secs => p_countdown_seconds) end,
          last_adapted_at = null,
          updated_at = now()
    where id = 1

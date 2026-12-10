@@ -80,7 +80,7 @@ export interface AttackResult {
 export type BroadcastState = Pick<
   GameState,
   "status" | "hp" | "max_hp" | "boss_form" | "boss_title" | "immune_element" | "weak_element" | "target_zone" | "starts_at"
-> & { players: number; minions: number };
+> & { players: number; minions: number; sent_at?: number };
 
 export interface BossAdaptation {
   boss_form: BossForm;
@@ -140,7 +140,8 @@ export const TOOL_META: Record<Tool, { label: string; emoji: string; seconds: nu
   rapid: { label: "Rapid Fire", emoji: "🌀", seconds: 10, help: "Tap faster for 10s" },
 };
 
-export const LOBBY_COUNTDOWN_SECONDS = 120;
+/** 0 = no timer: the host starts the battle manually with "Start now". */
+export const LOBBY_COUNTDOWN_SECONDS = 0;
 export const RAPID_TAPS_PER_SECOND = 14;
 export const ADAPT_INTERVAL_MS = 15_000;
 export const MAX_TAPS_PER_SECOND = 12;

@@ -10,6 +10,7 @@ import {
   isHost as checkIsHost,
   logEvent,
   openLobby,
+  INPUT_CHANNEL,
   ROOM_CHANNEL,
   simulateAttacks,
   spawnMinions,
@@ -33,7 +34,10 @@ import {
 } from "@/types/game";
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-const MAX_MINIONS = 5;
+/** Crabs on screen: about 3-4 per player, at least 6, at most 40. */
+const minionTarget = (players: number) => Math.min(40, Math.max(6, Math.round(players * 3.5)));
+/** Seconds a crab takes to charge from the horizon to the front of the screen. */
+const APPROACH_SECONDS = 3.2;
 type StageShot = { id: number; weapon: string; zone: Zone; aimY: number };
 
 /** Phones can't reach "localhost", so swap it for the laptop's LAN IP in dev. */
@@ -60,6 +64,7 @@ function formatCountdown(ms: number) {
 
 type ZoneCounts = Record<Zone, number>;
 type AdaptationEntry = { id: string; created_at: string; applied: BossAdaptation; fallback_used: boolean };
+type TopPlayer = { id: string; zone: Zone; damage: number };
 const emptyZones = (): ZoneCounts => ({ left: 0, center: 0, right: 0 });
 
 export default function StagePage() {
@@ -76,9 +81,13 @@ export default function StagePage() {
   const [taunt, setTaunt] = useState("");
   const [mvp, setMvp] = useState<{ totals: ZoneCounts; winner: Zone | null } | null>(null);
   const [adaptations, setAdaptations] = useState<AdaptationEntry[]>([]);
+  const [topPlayers, setTopPlayers] = useState<TopPlayer[]>([]);
+  const [fps, setFps] = useState(0);
+  const [realtimeLag, setRealtimeLag] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [flash, setFlash] = useState(0);
   const [shots, setShots] = useState<StageShot[]>([]);
+  const [hitMinions, setHitMinions] = useState<Set<string>>(() => new Set());
 
   const stateRef = useRef<GameState | null>(null);
   const particleRef = useRef<ParticleCanvasHandle>(null);
@@ -87,10 +96,28 @@ export default function StagePage() {
   const damageLog = useRef<{ t: number; d: number }[]>([]);
   const broadcastRef = useRef<ReturnType<ReturnType<typeof getSupabase>["channel"]> | null>(null);
   const lastSent = useRef("");
-  const starting = useRef(false);
   const bossHitSinceTick = useRef(false);
+  const lagSamples = useRef<number[]>([]);
 
   const totalPlayers = players.left + players.center + players.right;
+
+  useEffect(() => {
+    let frames = 0;
+    let frame = 0;
+    const countFrame = () => {
+      frames++;
+      frame = requestAnimationFrame(countFrame);
+    };
+    frame = requestAnimationFrame(countFrame);
+    const sample = window.setInterval(() => {
+      setFps(frames);
+      frames = 0;
+    }, 1000);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.clearInterval(sample);
+    };
+  }, []);
 
   // ------------------------------------------------------------ setup
 
@@ -179,8 +206,26 @@ export default function StagePage() {
           minionsRef.current.clear();
         } else {
           const m = row as Minion;
+          const previous = minionsRef.current.get(m.id);
+          if (m.alive && previous && m.hp < previous.hp) {
+            setHitMinions((current) => new Set(current).add(m.id));
+            window.setTimeout(() => {
+              setHitMinions((current) => {
+                const next = new Set(current);
+                next.delete(m.id);
+                return next;
+              });
+            }, 280);
+          }
           if (m.alive) minionsRef.current.set(m.id, m);
-          else minionsRef.current.delete(m.id);
+          else {
+            minionsRef.current.delete(m.id);
+            setHitMinions((current) => {
+              const next = new Set(current);
+              next.delete(m.id);
+              return next;
+            });
+          }
         }
         setMinions([...minionsRef.current.values()]);
       })
@@ -214,18 +259,27 @@ export default function StagePage() {
 
   // ------------------------------------------------------------ host loops
 
-  // Broadcast slim state to phones at 4 Hz (and immediately on important changes).
+  // Broadcast slim state to phones at 2 Hz (only when it changes, plus a 2 s keepalive).
+  // Phone shots arrive on a separate stage-only channel so phones never receive each other's traffic.
   useEffect(() => {
     if (host !== "yes") return;
     const sb = getSupabase();
-    const ch = sb
-      .channel(ROOM_CHANNEL, { config: { broadcast: { self: false } } })
+    const ch = sb.channel(ROOM_CHANNEL, { config: { broadcast: { self: false } } }).subscribe();
+    const input = sb
+      .channel(INPUT_CHANNEL, { config: { broadcast: { self: false } } })
       .on("broadcast", { event: "shot" }, ({ payload }) => {
         const shot = payload as { weapon?: string; zone?: Zone; aimY?: number };
         if (!shot.zone || !shot.weapon || !ZONES.includes(shot.zone)) return;
         const next = { id: Date.now() + Math.random(), weapon: shot.weapon, zone: shot.zone, aimY: shot.aimY ?? 0.42 };
         setShots((current) => [...current.slice(-20), next]);
         window.setTimeout(() => setShots((current) => current.filter((item) => item.id !== next.id)), 700);
+      })
+      .on("broadcast", { event: "rtt" }, ({ payload }) => {
+        // Phones report their own measured round trip occasionally (every ~10 s).
+        const r = (payload as { rtt?: number }).rtt;
+        if (typeof r !== "number" || r < 0 || r > 5000) return;
+        lagSamples.current = [...lagSamples.current.slice(-7), r];
+        setRealtimeLag(Math.round(lagSamples.current.reduce((sum, value) => sum + value, 0) / lagSamples.current.length));
       })
       .subscribe();
     broadcastRef.current = ch;
@@ -245,42 +299,35 @@ export default function StagePage() {
         starts_at: s.starts_at,
         players: p.left + p.center + p.right,
         minions: minionsRef.current.size,
+        sent_at: Date.now(),
       };
-      const key = JSON.stringify(payload);
+      const key = JSON.stringify({ ...payload, sent_at: 0 });
       if (!force && key === lastSent.current) return;
       lastSent.current = key;
       void ch.send({ type: "broadcast", event: "state", payload });
     };
-    const id = window.setInterval(() => send(false), 250);
+    const id = window.setInterval(() => send(false), 500);
     const keepalive = window.setInterval(() => send(true), 2000);
     return () => {
       window.clearInterval(id);
       window.clearInterval(keepalive);
       broadcastRef.current = null;
       void sb.removeChannel(ch);
+      void sb.removeChannel(input);
     };
   }, [host]);
 
-  // Lobby countdown: beep the last 5 seconds, auto-start at zero.
-  useEffect(() => {
-    if (host !== "yes" || state?.status !== "waiting" || !state.starts_at) return;
-    const left = Date.parse(state.starts_at) - now;
-    const secs = Math.ceil(left / 1000);
-    if (left > 0 && secs <= 5 && left % 1000 > 900) playCountdownBeep();
-    if (left <= 0 && !starting.current) {
-      starting.current = true;
-      playCountdownBeep(true);
-      void startBattle().finally(() => {
-        starting.current = false;
-      });
-    }
-  }, [host, state?.status, state?.starts_at, now]);
+  // No auto-start: only the host's "Start now" button starts a battle.
 
   // Keep minions on stage while the battle is active.
   useEffect(() => {
     if (host !== "yes" || state?.status !== "active") return;
-    void spawnMinions(MAX_MINIONS);
-    const id = window.setInterval(() => void spawnMinions(MAX_MINIONS), 2000);
+    const top = () => {
+      const p = playersRef.current;
+      void spawnMinions(minionTarget(p.left + p.center + p.right));
+    };
+    top();
+    const id = window.setInterval(top, 2000);
     return () => window.clearInterval(id);
   }, [host, state?.status]);
 
@@ -308,9 +355,21 @@ export default function StagePage() {
   useEffect(() => {
     if (state?.status !== "victory") return;
     (async () => {
-      const { data } = await getSupabase().from("attacks").select("zone, damage");
+      const { data } = await getSupabase().from("attacks").select("player_id, zone, damage");
       const totals = emptyZones();
-      (data ?? []).forEach((a: { zone: Zone; damage: number }) => (totals[a.zone] += a.damage));
+      const scores = new Map<string, { zone: Zone; damage: number }>();
+      (data ?? []).forEach((a: { player_id: string | null; zone: Zone; damage: number }) => {
+        totals[a.zone] += a.damage;
+        if (a.player_id) {
+          const score = scores.get(a.player_id) ?? { zone: a.zone, damage: 0 };
+          score.damage += a.damage;
+          scores.set(a.player_id, score);
+        }
+      });
+      setTopPlayers([...scores.entries()]
+        .map(([id, score]) => ({ id, ...score }))
+        .sort((a, b) => b.damage - a.damage)
+        .slice(0, 3));
       const winner = ZONES.reduce<Zone | null>((best, z) => (!best || totals[z] > totals[best] ? z : best), null);
       setMvp({ totals, winner: winner && totals[winner] > 0 ? winner : null });
     })();
@@ -327,6 +386,8 @@ export default function StagePage() {
       setState(s);
       setTaunt(s.last_taunt);
       setMvp(null);
+      setTopPlayers([]);
+      setAdaptations([]);
       void logEvent("hp_preset", { hp: hpPreset });
     }
   };
@@ -376,30 +437,67 @@ export default function StagePage() {
         <path d="M0 334Q360 310 720 334T1440 334" fill="none" stroke="#7dd3fc" strokeOpacity=".4" strokeWidth="3" />
       </svg>
 
+      {status !== "victory" && (
+        <div
+          aria-hidden
+          className={`pointer-events-none absolute left-1/2 top-[4%] z-[2] h-[68vh] w-[96vw] -translate-x-1/2 blur-3xl ${status === "waiting" ? "opacity-60" : "opacity-100"}`}
+          style={{ background: "radial-gradient(ellipse at center, rgba(153,27,27,.45) 0%, rgba(69,10,10,.22) 38%, transparent 72%)" }}
+        />
+      )}
+
       {/* Boss */}
-      {status !== "waiting" && (
+      {status !== "victory" && state && (
         <div
           key={flash}
-          className="absolute left-1/2 top-[42%] z-10 w-[min(68vw,720px)] -translate-x-1/2 -translate-y-1/2 transition-transform"
-          style={{ animation: "pulse-in 120ms ease-out" }}
+          className={`absolute left-1/2 top-[46%] z-10 w-[min(92vw,1050px)] -translate-x-1/2 -translate-y-1/2 transition-transform ${status === "waiting" ? "opacity-30" : "opacity-100"}`}
+          style={{ animation: flash ? "boss-recoil 180ms ease-out" : "pulse-in 120ms ease-out" }}
         >
-          {state && <BossCreature form={state.boss_form} />}
+          <BossCreature form={state.boss_form} />
         </div>
       )}
+
+      {status === "waiting" && (["slime", "bat", "crab"] as const).map((kind, index) => (
+        <div
+          key={`preview-${kind}`}
+          aria-hidden
+          className="absolute bottom-[18%] z-10 opacity-55"
+          style={{ left: `${24 + index * 26}%`, animation: `minion-bob ${1.2 + index * 0.2}s ease-in-out infinite` }}
+        >
+          <MinionCreature kind={kind} />
+        </div>
+      ))}
 
       {/* Minions */}
       {status === "active" &&
         minions.map((m) => (
-          <div
-            key={m.id}
-            className="absolute bottom-[18%] z-10 flex flex-col items-center"
-            style={{ left: `${m.lane * 100}%`, animation: "minion-bob 1.4s ease-in-out infinite" }}
-          >
-            <MinionCreature kind={m.kind} />
-            <span className="mt-1 h-1.5 w-16 overflow-hidden rounded-full bg-white/20">
-              <span className="block h-full bg-emerald-400" style={{ width: `${(m.hp / m.max_hp) * 100}%` }} />
-            </span>
-          </div>
+          (() => {
+            // Walk from the horizon toward the camera, based on real spawn time (no jumps on re-render).
+            const age = Math.min(APPROACH_SECONDS, Math.max(0, (Date.now() - Date.parse(m.spawned_at)) / 1000));
+            const x0 = 50 + (m.lane - 0.5) * 50; // near the horizon: bunched in the middle
+            const x1 = 50 + (m.lane - 0.5) * 110; // at the front: spread across the screen
+            const hit = hitMinions.has(m.id);
+            return (
+              <div
+                key={m.id}
+                className="absolute z-10 flex flex-col items-center"
+                style={{
+                  ["--x0" as string]: `${x0}%`,
+                  ["--x1" as string]: `${Math.min(96, Math.max(4, x1))}%`,
+                  animation: `minion-approach ${APPROACH_SECONDS}s linear ${-age}s forwards`,
+                  zIndex: 10 + Math.min(9, Math.round(age / 2)),
+                }}
+              >
+                <div style={{ animation: "minion-scuttle 0.5s ease-in-out infinite" }}>
+                  <div style={{ animation: hit ? "minion-hit 280ms ease-out" : undefined }}>
+                    <MinionCreature kind="crab" />
+                  </div>
+                </div>
+                <span className="mt-1 h-1.5 w-16 overflow-hidden rounded-full bg-white/20">
+                  <span className="block h-full bg-emerald-400 transition-[width] duration-150" style={{ width: `${(m.hp / m.max_hp) * 100}%` }} />
+                </span>
+              </div>
+            );
+          })()
         ))}
 
       {/* Phone shots fly from the player's wing toward their live tilt aim. */}
@@ -428,6 +526,12 @@ export default function StagePage() {
                   </span>
                 )}
                 <span className="text-white/60">{dps} DPS</span>
+                <span className={`rounded-full px-2 py-1 font-mono text-xs ${fps >= 50 ? "bg-emerald-400/15 text-emerald-200" : "bg-amber-400/15 text-amber-200"}`}>
+                  {fps} FPS
+                </span>
+                <span className="rounded-full bg-white/10 px-2 py-1 font-mono text-xs text-white/65">
+                  ROOM RTT {realtimeLag == null ? "--" : `${realtimeLag}ms`}
+                </span>
               </div>
             </div>
             <div className="mt-2 h-5 overflow-hidden rounded-full bg-white/10">
@@ -448,8 +552,8 @@ export default function StagePage() {
         </header>
       )}
 
-      {status === "active" && adaptations.length > 0 && (
-        <aside className="absolute bottom-6 left-6 z-20 w-80 rounded-2xl border border-cyan-200/20 bg-[#06111f]/85 p-4 shadow-[0_0_32px_rgba(34,211,238,.12)]">
+      {status !== "waiting" && adaptations.length > 0 && (
+        <aside className={`absolute bottom-6 left-6 ${status === "victory" ? "z-40" : "z-20"} w-80 rounded-2xl border border-cyan-200/20 bg-[#06111f]/85 p-4 shadow-[0_0_32px_rgba(34,211,238,.12)]`}>
           <p className="text-xs font-black tracking-[.22em] text-cyan-200">AI ADAPTATION</p>
           <div className="mt-2 space-y-3">
             {adaptations.map((entry, index) => (
@@ -469,23 +573,33 @@ export default function StagePage() {
 
       {/* Lobby */}
       {status === "waiting" && (
-        <section className="absolute inset-0 z-20 flex items-center justify-center gap-16 p-10">
-          <div className="flex flex-col items-center gap-4 rounded-3xl bg-white p-8 text-black">
-            {playUrl ? <QRCodeSVG value={playUrl} size={320} /> : <div className="h-80 w-80" />}
-            <p className="text-2xl font-black">Scan to join the battle</p>
-            <p className="font-mono text-sm text-black/60">{playUrl}</p>
+        <section className="absolute inset-0 z-20 flex flex-col items-center justify-start gap-6 overflow-y-auto p-4 pb-72 lg:flex-row lg:justify-center lg:gap-16 lg:p-10">
+          <div className="flex shrink-0 flex-col items-center gap-3 rounded-3xl bg-white p-4 text-center text-black lg:gap-4 lg:p-8">
+            {playUrl ? (
+              <QRCodeSVG value={playUrl} size={320} className="h-auto w-[min(68vw,320px)]" />
+            ) : (
+              <div className="aspect-square w-[min(68vw,320px)]" />
+            )}
+            <p className="text-xl font-black lg:text-2xl">Scan to join the battle</p>
+            <p className="break-all font-mono text-xs text-black/60 lg:text-sm">{playUrl}</p>
           </div>
-          <div className="flex max-w-md flex-col gap-6">
-            <h1 className="text-6xl font-black leading-tight">
+          <div className="flex w-full max-w-md flex-col items-center gap-4 text-center lg:items-start lg:gap-6 lg:text-left">
+            <h1 className="text-4xl font-black leading-tight lg:text-6xl">
               The Room <span className="text-fire">vs</span> The AI
             </h1>
             <div>
-              <p className="text-sm tracking-widest text-white/50">BATTLE STARTS IN</p>
-              <p className="font-mono text-8xl font-black">{state?.starts_at ? formatCountdown(countdown) : "--:--"}</p>
+              {state?.starts_at ? (
+                <>
+                  <p className="text-sm tracking-widest text-white/50">BATTLE STARTS IN</p>
+                  <p className="font-mono text-6xl font-black lg:text-8xl">{formatCountdown(countdown)}</p>
+                </>
+              ) : (
+                <p className="text-2xl font-black text-white/80 lg:text-3xl">Waiting for the host to start</p>
+              )}
             </div>
             <div>
-              <p className="text-4xl font-black">{totalPlayers} players joined</p>
-              <div className="mt-2 flex gap-4 text-white/70">
+              <p className="text-3xl font-black lg:text-4xl">{totalPlayers} players joined</p>
+              <div className="mt-2 flex flex-wrap justify-center gap-x-4 gap-y-1 text-white/70 lg:justify-start">
                 {ZONES.map((z) => (
                   <span key={z}>
                     {ZONE_META[z].label}: <b>{players[z]}</b>
@@ -496,7 +610,7 @@ export default function StagePage() {
             {host === "yes" && (
               <button
                 onClick={() => void onStartNow()}
-                className="rounded-2xl bg-fire px-8 py-5 text-2xl font-black text-black hover:brightness-110"
+                className="w-full rounded-2xl bg-fire px-8 py-5 text-2xl font-black text-black hover:brightness-110 lg:w-auto"
               >
                 ▶ Start now
               </button>
@@ -524,17 +638,32 @@ export default function StagePage() {
               ))}
             </div>
           )}
+          {topPlayers.length > 0 && (
+            <div className="rounded-2xl border border-white/15 bg-black/35 px-8 py-5 text-left">
+              <p className="mb-3 text-xs font-black tracking-[.2em] text-cyan-200">TOP PLAYERS</p>
+              <div className="flex gap-8 text-lg text-white/80">
+                {topPlayers.map((player, index) => (
+                  <div key={player.id}>
+                    <span className="text-lightning">#{index + 1}</span> Player {player.id.slice(0, 4)}
+                    <p className="text-sm text-white/50">
+                      {ZONE_META[player.zone].label} · {player.damage.toLocaleString()} damage
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
       )}
 
       {/* Corner: small QR during battle + host panel */}
-      <aside className="absolute bottom-4 right-4 z-40 flex flex-col items-end gap-2">
+      <aside className="absolute inset-x-3 bottom-3 z-40 flex flex-col items-end gap-2 sm:inset-x-auto sm:bottom-4 sm:right-4">
         {status !== "waiting" && playUrl && (
           <div className="rounded-xl bg-white p-2">
             <QRCodeSVG value={playUrl} size={96} />
           </div>
         )}
-        <div className="w-72 rounded-2xl bg-black/70 p-3 text-sm">
+        <div className="w-full rounded-2xl bg-black/80 p-3 text-sm sm:w-72">
           {host === "checking" && <p className="text-white/50">Checking host…</p>}
           {host === "no" && (
             <div className="flex flex-col gap-2">

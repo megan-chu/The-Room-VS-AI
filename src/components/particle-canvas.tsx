@@ -9,6 +9,7 @@ export type ParticleCanvasHandle = { burst: (x: number, y: number, color: string
 export const ParticleCanvas = forwardRef<ParticleCanvasHandle>(function ParticleCanvas(_props, forwardedRef) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const pool = useRef<Particle[]>([]);
+  const freeParticles = useRef<Particle[]>([]);
 
   useImperativeHandle(forwardedRef, () => ({
     burst(x, y, color, amount = 12) {
@@ -16,7 +17,17 @@ export const ParticleCanvas = forwardRef<ParticleCanvasHandle>(function Particle
       for (let i = 0; i < amount; i++) {
         const angle = Math.random() * Math.PI * 2;
         const speed = 1.2 + Math.random() * 5;
-        particles.push({
+        const particle = freeParticles.current.pop() ?? {
+          x: 0,
+          y: 0,
+          vx: 0,
+          vy: 0,
+          life: 0,
+          maxLife: 760,
+          size: 0,
+          color: "",
+        };
+        Object.assign(particle, {
           x,
           y,
           vx: Math.cos(angle) * speed,
@@ -26,8 +37,11 @@ export const ParticleCanvas = forwardRef<ParticleCanvasHandle>(function Particle
           size: 2 + Math.random() * 4,
           color,
         });
+        particles.push(particle);
       }
-      if (particles.length > 320) particles.splice(0, particles.length - 320);
+      if (particles.length > 320) {
+        freeParticles.current.push(...particles.splice(0, particles.length - 320));
+      }
     },
   }), []);
 
@@ -57,6 +71,7 @@ export const ParticleCanvas = forwardRef<ParticleCanvasHandle>(function Particle
         particle.life -= dt;
         if (particle.life <= 0) {
           pool.current.splice(i, 1);
+          freeParticles.current.push(particle);
           continue;
         }
         particle.x += particle.vx * dt * 0.06;

@@ -10,7 +10,10 @@ import {
   type Zone,
 } from "@/types/game";
 
+/** Stage -> phones: slim game state (phones subscribe). */
 export const ROOM_CHANNEL = "room-broadcast";
+/** Phones -> stage: shot effects. Only the stage subscribes; phones send over HTTP without joining. */
+export const INPUT_CHANNEL = "room-input";
 
 let client: SupabaseClient | null = null;
 

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { BossCreature, MinionCreature } from "@/components/creatures";
 import {
   computeDamage,
   ensureAnonSession,
@@ -11,6 +12,7 @@ import {
   hitMinion,
   joinGame,
   registerAttack,
+  INPUT_CHANNEL,
   ROOM_CHANNEL,
   useTool as activateTool,
 } from "@/lib/supabase";
@@ -59,6 +61,7 @@ export default function PlayPage() {
   const [aimY, setAimY] = useState(0.45);
   const [motionEnabled, setMotionEnabled] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [rtt, setRtt] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
   const uidRef = useRef<string | null>(null);
@@ -72,6 +75,7 @@ export default function PlayPage() {
   const roomChannel = useRef<ReturnType<ReturnType<typeof getSupabase>["channel"]> | null>(null);
   const aimBase = useRef<number | null>(null);
   const aimRef = useRef(0.45);
+  const lastRttReport = useRef(0);
 
   playerRef.current = player;
   gameRef.current = game;
@@ -170,7 +174,9 @@ export default function PlayPage() {
         setGame(payload as BroadcastState);
       })
       .subscribe();
-    roomChannel.current = channel;
+    // Shots go to a stage-only channel over HTTP: this phone never joins it,
+    // so it never receives other players' shots (keeps Realtime traffic linear, not N²).
+    roomChannel.current = sb.channel(INPUT_CHANNEL);
 
     const poll = async () => {
       if (Date.now() - lastBroadcast.current < 3000) return;
@@ -263,6 +269,16 @@ export default function PlayPage() {
     );
   };
 
+  /** RTT = time for this phone's own attack call; shown on the phone, shared with the stage every ~10 s. */
+  const reportRtt = (ms: number) => {
+    const rounded = Math.round(ms);
+    setRtt(rounded);
+    const nowMs = Date.now();
+    if (nowMs - lastRttReport.current < 10_000) return;
+    lastRttReport.current = nowMs;
+    void roomChannel.current?.httpSend("rtt", { rtt: rounded }).catch(() => undefined);
+  };
+
   const allowTap = () => {
     const p = playerRef.current;
     const rapid = p?.rapid_until && Date.parse(p.rapid_until) > Date.now();
@@ -276,7 +292,19 @@ export default function PlayPage() {
   };
 
   /** pointerdown: local feedback first (<5 ms), network second (fire-and-forget). */
-  const shoot = (weapon: Weapon, e: React.PointerEvent<HTMLButtonElement>) => {
+  /** Quick local hit flash on the tapped monster (compositor-only animation). */
+  const flash = (el: HTMLElement) => {
+    el.animate(
+      [
+        { transform: "scale(1)", filter: "brightness(1)" },
+        { transform: "scale(.92) translateX(-4px)", filter: "brightness(2.2)" },
+        { transform: "scale(1)", filter: "brightness(1)" },
+      ],
+      { duration: 220, easing: "ease-out" },
+    );
+  };
+
+  const shoot = (weapon: Weapon, e: React.PointerEvent<HTMLButtonElement>, forced?: Target) => {
     const p = playerRef.current;
     const g = gameRef.current;
     if (!p || !g || g.status !== "active") return;
@@ -288,23 +316,28 @@ export default function PlayPage() {
 
     // The stage boss is high on screen; minions are near the bottom.
     // Tilt above/below this line to choose which server action receives the shot.
-    const shotTarget: Target = aimRef.current >= 0.62 ? "minion" : "boss";
+    // No minions left? Don't waste the shot: it goes to the boss instead.
+    const shotTarget: Target = forced === "boss" ? "boss" : (forced === "minion" || aimRef.current >= 0.62) && g.minions > 0 ? "minion" : "boss";
+    if (forced) aimRef.current = shotTarget === "minion" ? 0.8 : 0.35; // stage draws the shot toward what was tapped
+    const sentAt = performance.now();
 
     const x = e.clientX;
     const y = e.clientY - 40;
     navigator.vibrate?.(30);
     playAttackSound(weapon);
 
-    void roomChannel.current?.send({
-      type: "broadcast",
-      event: "shot",
-      payload: { weapon, target: shotTarget, zone: p.zone, aimY: aimRef.current, at: Date.now() },
-    });
+    void roomChannel.current
+      ?.httpSend("shot", { weapon, target: shotTarget, zone: p.zone, aimY: aimRef.current, at: Date.now() })
+      .catch(() => undefined);
 
     if (shotTarget === "minion") {
       popup(`👾 -${weapon === "water" ? 5 : 10}`, ELEMENT_META[weapon].color, x, y);
       void hitMinion(weapon).then((res) => {
-        if (!res) return;
+        reportRtt(performance.now() - sentAt);
+        if (!res) {
+          showToast("Minion shot didn't register. Check your connection.");
+          return;
+        }
         if (res.reason === "no_minions") {
           showToast("No minions right now. Aim up at the boss!");
           return;
@@ -328,7 +361,16 @@ export default function PlayPage() {
     } else {
       popup(`HIT -${dmg}`, ELEMENT_META[weapon].color, x, y);
     }
-    void registerAttack(weapon);
+    void registerAttack(weapon).then((result) => {
+      reportRtt(performance.now() - sentAt);
+      if (!result) {
+        showToast("Boss shot didn't register. Check your connection.");
+      } else if (result.reason === "rate_limited") {
+        showToast("Too fast—let the shots land!");
+      } else if (result.reason === "not_active") {
+        showToast("The battle isn't active yet.");
+      }
+    });
   };
 
   const onUseTool = async (tool: Tool) => {
@@ -375,6 +417,12 @@ export default function PlayPage() {
         </span>
       </header>
 
+      {phase === "ready" && (
+        <div className="absolute right-4 top-10 z-10 rounded-full bg-white/10 px-2 py-1 font-mono text-[10px] text-white/60">
+          RTT {rtt == null ? "--" : `${rtt}ms`}
+        </div>
+      )}
+
       {phase === "error" && (
         <section className="flex flex-1 flex-col items-center justify-center gap-4 text-center">
           <p className="text-lg">{errorMsg}</p>
@@ -413,10 +461,16 @@ export default function PlayPage() {
             {game ? ` · ${game.players} player${game.players === 1 ? "" : "s"} joined` : ""}
           </p>
           <div className="rounded-2xl bg-white/5 px-8 py-5">
-            <p className="text-xs tracking-widest text-white/50">BATTLE STARTS IN</p>
-            <p className="font-mono text-5xl font-black">
-              {game?.starts_at ? formatCountdown(Date.parse(game.starts_at) - now) : "--:--"}
-            </p>
+            {game?.starts_at ? (
+              <>
+                <p className="text-xs tracking-widest text-white/50">BATTLE STARTS IN</p>
+                <p className="font-mono text-5xl font-black">
+                  {formatCountdown(Date.parse(game.starts_at) - now)}
+                </p>
+              </>
+            ) : (
+              <p className="animate-pulse text-xl font-black">Waiting for the host to start…</p>
+            )}
           </div>
           <ul className="max-w-xs space-y-1 text-left text-sm text-white/60">
             <li>💧 You start with Water.</li>
@@ -464,26 +518,42 @@ export default function PlayPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 rounded-2xl bg-white/5 px-4 py-3">
-            <span className="text-xs font-bold tracking-widest text-white/60">AIM</span>
-            <span className="text-xs text-white/60">tilt up for boss · down for minions</span>
-            <button onPointerDown={() => void enableMotionAim()} className="ml-auto rounded-lg bg-white/10 px-3 py-2 text-xs font-bold">
-              {motionEnabled ? "MOTION ON" : "ENABLE MOTION"}
+          {/* Mini arena: the same boss and crabs as the big screen. Tap a monster to shoot it. */}
+          <div className="relative overflow-hidden rounded-2xl border border-white/10 bg-gradient-to-b from-[#0b2236] to-[#04101b]">
+            <button
+              aria-label={`Shoot ${game.boss_title}`}
+              onPointerDown={(e) => {
+                flash(e.currentTarget);
+                shoot(selectedWeapon, e, "boss");
+              }}
+              className="mx-auto block w-[78%] touch-manipulation pt-2"
+            >
+              <BossCreature form={game.boss_form} />
             </button>
+            <div className="flex min-h-14 flex-wrap items-end justify-center gap-1 px-2 pb-2">
+              {game.minions > 0 ? (
+                Array.from({ length: Math.min(game.minions, 8) }, (_, i) => (
+                  <button
+                    key={i}
+                    aria-label="Shoot a crab"
+                    onPointerDown={(e) => {
+                      flash(e.currentTarget);
+                      shoot(selectedWeapon, e, "minion");
+                    }}
+                    className="touch-manipulation"
+                  >
+                    <MinionCreature kind="crab" />
+                  </button>
+                ))
+              ) : (
+                <p className="py-4 text-xs text-white/50">No crabs right now. Hit the boss!</p>
+              )}
+              {game.minions > 8 && <span className="self-center text-xs font-bold text-white/60">+{game.minions - 8}</span>}
+            </div>
+            <p className="pointer-events-none absolute left-3 top-2 text-[10px] font-black tracking-widest text-white/50">
+              TAP A MONSTER TO SHOOT
+            </p>
           </div>
-          <input
-            aria-label="Aim height fallback"
-            type="range"
-            min="20"
-            max="90"
-            value={Math.round(aimY * 100)}
-            onChange={(e) => {
-              const next = Number(e.target.value) / 100;
-              aimRef.current = next;
-              setAimY(next);
-            }}
-            className="h-2 w-full accent-cyan-300"
-          />
 
           {danger && (
             <div className="rounded-xl bg-red-600 px-3 py-2 text-center text-sm font-black">
@@ -527,6 +597,11 @@ export default function PlayPage() {
             className="h-20 rounded-3xl bg-fire text-3xl font-black text-black shadow-[0_0_30px_rgba(255,90,31,.35)] active:scale-95"
           >
             SHOOT {ELEMENT_META[selectedWeapon].emoji}
+            <span className="mt-1 block text-xs font-bold tracking-widest text-black/65">
+              {aimY >= 0.62
+                ? `${selectedWeapon === "water" ? 5 : 10} DAMAGE / HIT`
+                : `${computeDamage(selectedWeapon, game, player)} DAMAGE / HIT`}
+            </span>
           </button>
 
           {/* Tools + ultimate */}
