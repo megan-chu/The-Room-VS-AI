@@ -1,55 +1,63 @@
 # The Room vs The AI
 
-A room-scale boss battle. Players scan a QR code, choose a wing, tilt their phone up to aim at the boss or down to aim at minions, and tap **SHOOT**. Attacks, health and minions are shared through Supabase.
+![The Room vs The AI: a kraken over the Marina Bay skyline with an army of crabs marching toward the audience](docs/thumbnail.jpg)
 
-## Local setup
+**▶ Play it live: https://the-room-vs-ai.vercel.app** · open [`/stage`](https://the-room-vs-ai.vercel.app/stage) on a big screen, scan the QR with your phone. Built in 90 minutes at Supabase Builder Day Singapore.
 
-Requires Node.js 24 and npm 11.
+The whole room fights one AI boss together. The projector shows a kaiju over the Marina Bay skyline and an army of crabs marching toward the audience. Everyone scans a QR code, no sign-up, and their phone becomes a controller showing the same monsters: **tap the boss or a crab to shoot it**. Every 15 seconds the AI studies how the room is attacking and **mutates**: it goes immune to your favourite element, picks a new form, targets the wing doing the most damage, and taunts you out loud.
 
-1. Install dependencies with `npm ci`.
-2. Copy `.env.example` to `.env.local` and fill in the Supabase project URL and anon/publishable key. These browser values are safe to expose when database row-level security is enabled; never put a Supabase service/secret key in a `NEXT_PUBLIC_` variable.
-3. In the Supabase dashboard, enable Anonymous sign-ins and Email OTP sign-in.
-4. Run `supabase/migrations/20261210000001_init.sql` in the Supabase SQL Editor, or link the project and push it with the Supabase CLI:
+## How to play
 
+1. **Host** opens `/stage` on the projector laptop, signs in (email magic link, allowlisted host), picks an HP size and presses **New lobby**.
+2. **Players** scan the QR, pick their wing (Left / Center / Right) and wait.
+3. Host presses **Start now**. There is no timer; only the host starts the battle.
+4. Everyone starts with 💧 **Water**. Killing crabs unlocks 🔥 Fire (2 kills), ❄️ Ice (4) and ⚡ Lightning (6), charges the **MEGA BLAST**, and drops tools (💥 Double damage, 🛡️ Shield, 🌀 Rapid fire).
+5. Hit the boss with its **weak** element for critical damage; its **immune** element does nothing. When the boss attacks your wing, your damage is halved unless you use a Shield.
+6. Boss HP hits 0: victory screen with the MVP wing.
+
+HP presets: 5,000 (solo / a few players), 25,000, 60,000 (a room of about 60), 150,000.
+
+## How it uses Supabase
+
+| Feature | Supabase |
+|---|---|
+| Zero-friction players | **Anonymous sign-ins**: each phone gets a real user ID silently |
+| Host-only controls | **Email OTP** + `game_hosts` allowlist checked in SQL (`is_host()`) |
+| Cheat-proof combat | Tables are read-only to browsers (**RLS**); every write goes through `SECURITY DEFINER` **Postgres functions** (`register_attack`, `hit_minion`, `fire_ultimate`, `use_tool`, `open_lobby`, `start_battle`, `spawn_minions`) with atomic HP updates and a per-player rate limit |
+| Live projector | **Realtime Postgres changes** (game state, attacks, minions, players) |
+| Phone sync | **Realtime Broadcast**: the stage fans out a slim state twice a second; phones send shots on a stage-only channel |
+| The AI | **Edge Function** `boss-adapt`: game rules decide immunity / weakness / target wing; OpenAI `gpt-6-luna` (strict JSON schema) picks the next form and taunt; `tts-1` voices it; deterministic fallback if the model fails |
+| Audit trail | `boss_adaptations` (every AI decision with latency) and `game_events` (host actions, victories) |
+
+Stack: Next.js 16, React 19, Tailwind 4, Supabase, OpenAI, Vercel.
+
+## Run it yourself
+
+Requires Node.js 24.
+
+1. `npm ci`
+2. Copy `.env.example` to `.env.local` and fill in your Supabase URL and publishable (anon) key.
+3. Supabase dashboard: enable **Anonymous sign-ins** and **Email** sign-in.
+4. Apply the schema: paste `supabase/migrations/20261210000001_init.sql` into the SQL Editor, or:
    ```sh
    npx supabase login
    npx supabase link --project-ref YOUR_PROJECT_REF
    npx supabase db push
    ```
-
-5. Allowlist the host account in the SQL Editor:
-
-   ```sql
-   insert into public.game_hosts (email) values ('host@example.com');
+5. Allowlist the host: `insert into public.game_hosts (email) values ('host@example.com');`
+6. Deploy the AI function and its secrets:
+   ```sh
+   npx supabase secrets set OPENAI_API_KEY=sk-... OPENAI_MODEL=gpt-6-luna OPENAI_TTS_MODEL=tts-1 OPENAI_TTS_VOICE=onyx
+   npx supabase functions deploy boss-adapt --no-verify-jwt
    ```
+   (The function checks the host itself.)
+7. Auth → URL Configuration: set the Site URL and add redirect URLs (`http://localhost:3000/**`, your LAN URL, your deployed URL).
+8. `npm run dev -- -H 0.0.0.0`, open `http://localhost:3000/stage` on the laptop; phones on the same Wi-Fi scan the QR.
 
-6. Add the local URL to Supabase Auth **URL Configuration → Redirect URLs**. For phones on the same Wi-Fi, add the laptop’s LAN URL too (for example `http://192.168.1.20:3000/**`). Add the deployed HTTPS URL before hosting a public game.
-7. Start the app with `npm run dev`. Open `/stage` on the projector laptop; players scan the displayed QR code. The host signs in with the allowlisted email, opens a lobby, and starts the match.
+Deploy the web app to Vercel with `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` and optionally `NEXT_PUBLIC_SITE_URL`. The OpenAI key lives only in Supabase secrets.
 
-## AI boss function
+## Notes
 
-Deploy `supabase/functions/boss-adapt/index.ts` as the `boss-adapt` Edge Function. The Supabase CLI can deploy it with:
-
-```sh
-npx supabase functions deploy boss-adapt
-```
-
-Or create/deploy it from **Supabase Dashboard → Edge Functions**. Add `OPENAI_API_KEY` to **Edge Function Secrets** in the Supabase dashboard. Optional secrets are `OPENAI_MODEL` (defaults to `gpt-6-luna`), `OPENAI_TTS_MODEL` (defaults to `tts-1`), and `OPENAI_TTS_VOICE` (defaults to `onyx`).
-
-The function verifies the signed-in user is a host, enforces a 12-second adaptation cooldown, derives immunity/weakness/target-zone from recent attacks, asks the model for a boss form and taunt, updates the game state, then attempts speech synthesis with a three-second timeout. If model generation fails, it applies a deterministic fallback.
-
-## Deploy the web app
-
-Import the repository into Vercel and configure these web-app environment variables:
-
-- `NEXT_PUBLIC_SUPABASE_URL`
-- `NEXT_PUBLIC_SUPABASE_ANON_KEY`
-- `NEXT_PUBLIC_SITE_URL` (the deployed origin, such as `https://your-game.vercel.app`)
-
-Add the deployment and local development URLs to Supabase Auth redirect URLs. Run `npm run typecheck` and `npm run build` before the demo.
-
-## Demo flow
-
-- `/stage` shows the lobby QR, live player counts, boss battle, minions, damage effects and victory.
-- `/play` is the phone controller. Pick a wing, enable motion aim if prompted (or use the aim slider), choose an unlocked weapon, and tap **SHOOT**. Aim up for the boss and down for minions.
-- The stage requires an allowlisted email host session to open lobbies, start the battle and run the adaptation loop.
+- Keep the host `/stage` tab open during a battle: it spawns crabs, runs the AI loop and broadcasts state to phones.
+- Free-tier Realtime allows about 100 messages/s. Each tap currently costs about 3 Realtime messages at the stage, so very large rooms should use a paid plan (next step: cut this to 1 per tap).
+- Boss and crab art is original SVG.

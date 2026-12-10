@@ -148,11 +148,23 @@ export function MinionCreature({ kind }: { kind: Minion["kind"] }) {
       <path d="M43 58L47 66L50 58L54 66L58 58" fill="#e9d7c0"/>
     </>}
     {kind === "crab" && <>
-      <path d="M22 38L34 27L50 23L67 28L79 39L75 62L62 73L38 74L25 64Z" fill="#542824" stroke="#b56a55" strokeWidth="4"/>
-      <path d="M24 43L13 32L8 14L24 19L36 34M77 43L88 32L93 14L77 19L65 34" fill="none" stroke="#8f4034" strokeLinecap="round" strokeWidth="8"/>
-      <path d="M20 47L8 43M80 47L92 43M34 68L24 81M44 71L41 82M66 68L76 81M56 71L59 82" stroke="#d29a73" strokeLinecap="round" strokeWidth="5"/>
-      <path d="M32 41L45 37L42 49ZM68 41L55 37L58 49Z" fill="#ff352b"/><circle cx="42" cy="42" r="3" fill="#fff1ad"/><circle cx="58" cy="42" r="3" fill="#fff1ad"/>
-      <path d="M35 57L50 62L65 56L59 69L50 65L42 70Z" fill="#100d11"/><path d="M40 58L45 66L50 59L55 66L60 57" fill="#e9d7c0"/>
+      {/* legs: three per side, splayed */}
+      <path d="M26 58L10 52L4 62M28 64L12 66L8 76M33 69L20 78L18 84M74 58L90 52L96 62M72 64L88 66L92 76M67 69L80 78L82 84" fill="none" stroke="#7f2a1f" strokeLinecap="round" strokeLinejoin="round" strokeWidth="4"/>
+      {/* raised arms + big open claws */}
+      <path d="M30 50L20 38L16 28M70 50L80 38L84 28" fill="none" stroke="#9b3324" strokeLinecap="round" strokeWidth="7"/>
+      <path d="M4 22Q8 8 20 10Q26 14 22 22L15 20L13 30Q4 30 4 22Z" fill="#c2412c" stroke="#3b0d07" strokeWidth="3"/>
+      <path d="M96 22Q92 8 80 10Q74 14 78 22L85 20L87 30Q96 30 96 22Z" fill="#c2412c" stroke="#3b0d07" strokeWidth="3"/>
+      {/* eye stalks */}
+      <path d="M42 46L40 34M58 46L60 34" stroke="#9b3324" strokeLinecap="round" strokeWidth="4"/>
+      <circle cx="40" cy="32" r="5" fill="#fde047" stroke="#3b0d07" strokeWidth="2"/><circle cx="60" cy="32" r="5" fill="#fde047" stroke="#3b0d07" strokeWidth="2"/>
+      <rect x="37" y="31" width="6" height="2.4" rx="1" fill="#111"/><rect x="57" y="31" width="6" height="2.4" rx="1" fill="#111"/>
+      {/* wide flat shell */}
+      <path d="M18 58Q20 42 50 40Q80 42 82 58Q78 72 50 74Q22 72 18 58Z" fill="#b5381f" stroke="#3b0d07" strokeWidth="3.5"/>
+      <path d="M28 52Q50 44 72 52" fill="none" stroke="#e2735a" strokeOpacity=".7" strokeWidth="3" strokeLinecap="round"/>
+      <circle cx="34" cy="58" r="2.4" fill="#7f1d1d"/><circle cx="66" cy="58" r="2.4" fill="#7f1d1d"/><circle cx="50" cy="55" r="2.4" fill="#7f1d1d"/>
+      {/* angry mouth with fangs */}
+      <path d="M38 64Q50 60 62 64L57 70L50 67L43 70Z" fill="#1a0505"/>
+      <path d="M42 64L44 69L46 63M54 63L56 69L58 64" fill="#f5e6d3"/>
     </>}
   </svg>;
 }
